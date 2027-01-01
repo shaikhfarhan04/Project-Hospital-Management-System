@@ -4,7 +4,7 @@ pipeline {
     options {
         timestamps()
         disableConcurrentBuilds()
-        timeout(time: 20, unit: 'MINUTES')
+        timeout(time: 25, unit: 'MINUTES')
     }
 
     triggers {
@@ -13,8 +13,14 @@ pipeline {
 
     environment {
         APP_NAME = 'hospital-management'
-        IMAGE_NAME = 'hospital-management'
         APP_PORT = '8080'
+
+        AWS_REGION = 'us-east-1'
+        AWS_ACCOUNT_ID = '194154437225'
+        ECR_REPOSITORY = 'hospital-management'
+        ECR_REGISTRY = '194154437225.dkr.ecr.us-east-1.amazonaws.com'
+        ECR_IMAGE = '194154437225.dkr.ecr.us-east-1.amazonaws.com/hospital-management'
+        IMAGE_TAG = "build-${BUILD_NUMBER}"
     }
 
     stages {
@@ -53,8 +59,12 @@ pipeline {
         stage('Docker Build') {
             steps {
                 sh '''
+                    set -eu
+
                     docker build --pull \
-                      -t ${IMAGE_NAME}:${BUILD_NUMBER} .
+                      -t ${ECR_IMAGE}:${IMAGE_TAG} .
+
+                    echo "Built image: ${ECR_IMAGE}:${IMAGE_TAG}"
                 '''
             }
         }
@@ -65,67 +75,98 @@ pipeline {
                     trivy image \
                       --severity HIGH,CRITICAL \
                       --exit-code 0 \
-                      ${IMAGE_NAME}:${BUILD_NUMBER}
+                      ${ECR_IMAGE}:${IMAGE_TAG}
                 '''
             }
         }
 
-        stage('Deploy to EC2') {
+        stage('ECR Login and Push') {
             steps {
                 sh '''
                     set -eu
 
-                    NEW_IMAGE="${IMAGE_NAME}:${BUILD_NUMBER}"
+                    aws sts get-caller-identity
 
-                    docker rm -f ${APP_NAME}-previous >/dev/null 2>&1 || true
+                    aws ecr get-login-password \
+                      --region ${AWS_REGION} \
+                    | docker login \
+                      --username AWS \
+                      --password-stdin ${ECR_REGISTRY}
 
-                    if docker inspect ${APP_NAME} >/dev/null 2>&1; then
-                        docker stop ${APP_NAME}
-                        docker rename ${APP_NAME} ${APP_NAME}-previous
+                    docker push ${ECR_IMAGE}:${IMAGE_TAG}
+
+                    echo "Image successfully pushed to ECR"
+                '''
+            }
+        }
+
+        stage('Deploy from ECR to EC2') {
+            steps {
+                sh '''
+                    set -eu
+
+                    NEW_IMAGE="${ECR_IMAGE}:${IMAGE_TAG}"
+                    PREVIOUS="${APP_NAME}-previous"
+
+                    echo "Pulling deployment image from ECR..."
+                    docker pull "${NEW_IMAGE}"
+
+                    # Remove any stale rollback container.
+                    docker rm -f "${PREVIOUS}" >/dev/null 2>&1 || true
+
+                    # Preserve the currently running application.
+                    if docker inspect "${APP_NAME}" >/dev/null 2>&1; then
+                        docker stop "${APP_NAME}"
+                        docker rename "${APP_NAME}" "${PREVIOUS}"
                     fi
 
+                    restore_previous() {
+                        docker rm -f "${APP_NAME}" >/dev/null 2>&1 || true
+
+                        if docker inspect "${PREVIOUS}" >/dev/null 2>&1; then
+                            docker rename "${PREVIOUS}" "${APP_NAME}"
+                            docker start "${APP_NAME}"
+                            echo "Previous application version restored."
+                        fi
+                    }
+
+                    # Start the new ECR image.
                     if ! docker run -d \
-                        --name ${APP_NAME} \
+                        --name "${APP_NAME}" \
                         --restart unless-stopped \
                         -p ${APP_PORT}:8080 \
                         "${NEW_IMAGE}"; then
 
-                        docker rm -f ${APP_NAME} >/dev/null 2>&1 || true
-
-                        if docker inspect ${APP_NAME}-previous >/dev/null 2>&1; then
-                            docker rename ${APP_NAME}-previous ${APP_NAME}
-                            docker start ${APP_NAME}
-                        fi
-
-                        echo "Deployment failed; previous version restored"
+                        restore_previous
                         exit 1
                     fi
 
+                    # Wait for application HTTP response.
                     HEALTHY=0
 
                     for attempt in $(seq 1 12); do
-                        if curl -fsS http://127.0.0.1:${APP_PORT}/ >/dev/null; then
+                        if curl -fsS \
+                            http://127.0.0.1:${APP_PORT}/ \
+                            >/dev/null; then
+
                             HEALTHY=1
                             break
                         fi
+
+                        echo "Waiting for application... attempt ${attempt}/12"
                         sleep 5
                     done
 
-                    if [ "$HEALTHY" -ne 1 ]; then
-                        docker rm -f ${APP_NAME} >/dev/null 2>&1 || true
-
-                        if docker inspect ${APP_NAME}-previous >/dev/null 2>&1; then
-                            docker rename ${APP_NAME}-previous ${APP_NAME}
-                            docker start ${APP_NAME}
-                        fi
-
-                        echo "Smoke test failed; previous version restored"
+                    if [ "${HEALTHY}" -ne 1 ]; then
+                        echo "New deployment failed health verification."
+                        restore_previous
                         exit 1
                     fi
 
-                    docker rm -f ${APP_NAME}-previous >/dev/null 2>&1 || true
+                    # Deployment passed; remove rollback container.
+                    docker rm -f "${PREVIOUS}" >/dev/null 2>&1 || true
 
-                    echo "Deployment successful"
+                    echo "Deployment successful: ${NEW_IMAGE}"
                     curl -I http://127.0.0.1:${APP_PORT}/
                 '''
             }
@@ -134,16 +175,18 @@ pipeline {
 
     post {
         success {
-            echo 'Hospital Management deployment completed successfully.'
+            echo 'Hospital Management CI/CD pipeline completed successfully.'
         }
 
         failure {
-            echo 'Pipeline failed. Review the stage logs and deployment status.'
+            echo 'Pipeline failed. Check stage logs and deployment status.'
         }
 
         always {
-            sh 'free -h'
-            sh 'docker ps --format "table {{.Names}}\\t{{.Status}}\\t{{.Ports}}"'
+            sh '''
+                free -h
+                docker ps --format "table {{.Names}}\\t{{.Image}}\\t{{.Status}}\\t{{.Ports}}"
+            '''
         }
     }
 }
