@@ -87,7 +87,7 @@ pipeline {
                     if ! docker run -d \
                         --name ${APP_NAME} \
                         --restart unless-stopped \
-                        -p ${APP_PORT}:80 \
+                        -p ${APP_PORT}:8080 \
                         "${NEW_IMAGE}"; then
 
                         docker rm -f ${APP_NAME} >/dev/null 2>&1 || true
